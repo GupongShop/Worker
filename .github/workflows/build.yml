@@ -1,0 +1,489 @@
+name: Build Flutter APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID from Bot'
+        required: true
+        type: string
+      userId:
+        description: 'User ID'
+        required: true
+        type: string
+      payload:
+        description: 'Build Payload JSON'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Android SDK bawaan GitHub Runner.
+      # Tidak menggunakan android-actions/setup-android karena sdkmanager
+      # dari action tersebut gagal pada proses setup sebelumnya.
+      - name: Setup Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          export ANDROID_HOME="\${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+          if [ ! -d "$ANDROID_HOME" ]; then
+            echo "Android SDK tidak ditemukan: $ANDROID_HOME"
+            exit 1
+          fi
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan."
+            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager || true
+            exit 1
+          fi
+
+          echo "SDK Manager: $SDKMANAGER"
+          "$SDKMANAGER" --version
+
+          echo "Menerima Android SDK licenses..."
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
+
+          install_android_packages() {
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+              "platform-tools" \
+              "platforms;android-36" \
+              "build-tools;36.0.0"
+          }
+
+          echo "Memasang Android SDK packages..."
+
+          SUCCESS=0
+
+          for attempt in 1 2 3; do
+            echo "Percobaan instalasi SDK $attempt/3"
+
+            if install_android_packages; then
+              SUCCESS=1
+              break
+            fi
+
+            echo "Instalasi SDK gagal pada percobaan $attempt."
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "Gagal memasang Android SDK setelah 3 percobaan."
+            exit 1
+          fi
+
+          echo "Android SDK berhasil disiapkan."
+          ls -la "$ANDROID_HOME/platforms" || true
+          ls -la "$ANDROID_HOME/build-tools" || true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: true
+
+      - name: Extract project
+        shell: bash
+        env:
+          BUILD_PAYLOAD: \${{ inputs.payload }}
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          set -e
+
+          mkdir -p project
+
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+          import zipfile
+          import io
+          import urllib.request
+
+          data = json.loads(os.environ["BUILD_PAYLOAD"])
+
+          encoded = (
+              data.get("zipBase64")
+              or data.get("zip")
+              or data.get("file")
+          )
+
+          if encoded:
+              if isinstance(encoded, str) and encoded.startswith("data:"):
+                  encoded = encoded.split(",", 1)[1]
+
+              raw = base64.b64decode(encoded)
+
+          else:
+              url = data.get("url")
+
+              if not url:
+                  raise SystemExit(
+                      "Payload tidak memiliki zipBase64 atau URL asset."
+                  )
+
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/octet-stream",
+                      "User-Agent": "LZ-Builder"
+                  }
+              )
+
+              with urllib.request.urlopen(request, timeout=180) as response:
+                  raw = response.read()
+
+          if not raw:
+              raise SystemExit("File ZIP kosong.")
+
+          with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+              archive.extractall("project")
+
+          print("Project berhasil diekstrak.")
+          PY
+
+          echo "Isi direktori project:"
+          ls -la project
+
+      - name: Fix Gradle & SDK Compatibility
+        shell: bash
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          root = Path("project")
+
+          agp_version = "8.13.2"
+          kotlin_version = "2.2.20"
+
+          gradle_files = [
+              root / "android" / "settings.gradle",
+              root / "android" / "settings.gradle.kts",
+          ]
+
+          for file in gradle_files:
+              if not file.exists():
+                  continue
+
+              content = file.read_text()
+
+              # Kotlin DSL Android application.
+              content = re.sub(
+                  r"""(id\\s*\\(\\s*["']com\\.android\\.application["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  lambda m: m.group(1) + '"' + agp_version + '"',
+                  content
+              )
+
+              # Kotlin DSL Android library.
+              content = re.sub(
+                  r"""(id\\s*\\(\\s*["']com\\.android\\.library["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  lambda m: m.group(1) + '"' + agp_version + '"',
+                  content
+              )
+
+              # Kotlin DSL Kotlin Android.
+              content = re.sub(
+                  r"""(id\\s*\\(\\s*["']org\\.jetbrains\\.kotlin\\.android["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  lambda m: m.group(1) + '"' + kotlin_version + '"',
+                  content
+              )
+
+              # Groovy DSL Android application.
+              content = re.sub(
+                  r"""(id\\s+['"]com\\.android\\.application['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + "'" + agp_version + "'",
+                  content
+              )
+
+              # Groovy DSL Android library.
+              content = re.sub(
+                  r"""(id\\s+['"]com\\.android\\.library['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + "'" + agp_version + "'",
+                  content
+              )
+
+              # Groovy DSL Kotlin Android.
+              content = re.sub(
+                  r"""(id\\s+['"]org\\.jetbrains\\.kotlin\\.android['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + "'" + kotlin_version + "'",
+                  content
+              )
+
+              file.write_text(content)
+
+          # Root Gradle files.
+          for name in ("build.gradle", "build.gradle.kts"):
+              file = root / "android" / name
+
+              if not file.exists():
+                  continue
+
+              content = file.read_text()
+
+              content = re.sub(
+                  r"""(com\\.android\\.tools\\.build:gradle:)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + agp_version,
+                  content
+              )
+
+              content = re.sub(
+                  r"""(org\\.jetbrains\\.kotlin:kotlin-gradle-plugin:)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + kotlin_version,
+                  content
+              )
+
+              content = re.sub(
+                  r"""(kotlin_version\\s*=\\s*)['"][^'"]+['"]""",
+                  lambda m: m.group(1) + "'" + kotlin_version + "'",
+                  content
+              )
+
+              file.write_text(content)
+
+          # Gradle wrapper.
+          wrapper = (
+              root /
+              "android" /
+              "gradle" /
+              "wrapper" /
+              "gradle-wrapper.properties"
+          )
+
+          if wrapper.exists():
+              content = wrapper.read_text()
+
+              content = re.sub(
+                  r"distributionUrl=.*",
+                  "distributionUrl=https\\\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip",
+                  content
+              )
+
+              wrapper.write_text(content)
+
+          # SDK versions: hanya mengganti angka agar sintaks Groovy
+          # dan Kotlin DSL tetap dipertahankan.
+          for file in root.glob("android/**/build.gradle*"):
+              content = file.read_text()
+
+              content = re.sub(
+                  r"(?m)^(\\s*compileSdk(?:Version)?\\s*(?:=\\s*)?)\\d+",
+                  lambda m: m.group(1) + "36",
+                  content
+              )
+
+              content = re.sub(
+                  r"(?m)^(\\s*targetSdk(?:Version)?\\s*(?:=\\s*)?)\\d+",
+                  lambda m: m.group(1) + "36",
+                  content
+              )
+
+              file.write_text(content)
+
+          print("Gradle, AGP, Kotlin, compileSdk, dan targetSdk selesai diperiksa.")
+          PY
+
+      - name: Cache Gradle distribution
+        uses: actions/cache@v4
+        with:
+          path: /tmp/gradle-8.14.3-bin.zip
+          key: gradle-dist-8.14.3
+
+      - name: Prefetch Gradle distribution
+        shell: bash
+        run: |
+          WRAPPER="project/android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ ! -f "$WRAPPER" ]; then
+            echo "gradle-wrapper.properties tidak ada, lewati."
+            exit 0
+          fi
+
+          if [ ! -s /tmp/gradle-8.14.3-bin.zip ]; then
+            for url in \\
+              https://services.gradle.org/distributions/gradle-8.14.3-bin.zip \\
+              https://mirrors.cloud.tencent.com/gradle/gradle-8.14.3-bin.zip \\
+              https://repo.huaweicloud.com/gradle/gradle-8.14.3-bin.zip \\
+              https://mirrors.aliyun.com/gradle/gradle-8.14.3-bin.zip
+            do
+              echo "Mencoba: $url"
+              rm -f /tmp/gradle-8.14.3-bin.zip
+
+              if curl -fL --retry 2 --retry-delay 5 --retry-all-errors --connect-timeout 20 -o /tmp/gradle-8.14.3-bin.zip "$url" && unzip -tq /tmp/gradle-8.14.3-bin.zip > /dev/null 2>&1; then
+                echo "Berhasil dari: $url"
+                break
+              fi
+
+              echo "Gagal dari: $url"
+              rm -f /tmp/gradle-8.14.3-bin.zip
+            done
+          fi
+
+          if [ -s /tmp/gradle-8.14.3-bin.zip ]; then
+            sed -i 's#^distributionUrl=.*#distributionUrl=file:///tmp/gradle-8.14.3-bin.zip#' "$WRAPPER"
+            echo "Gradle dipakai dari file lokal."
+          else
+            echo "Prefetch gagal, wrapper akan mengunduh sendiri."
+          fi
+
+      # Jangan inject repository Maven secara global ke semua project.
+      # Project Flutter publik dapat memakai RepositoriesMode.PREFER_SETTINGS;
+      # injeksi melalui allprojects/init.d bisa memicu konflik repository.
+      # Tampilkan konfigurasi Gradle project untuk diagnosis tanpa mengubahnya.
+      - name: Inspect Gradle repository configuration
+        shell: bash
+        run: |
+          set +e
+
+          echo "========== SETTINGS GRADLE =========="
+          for file in project/android/settings.gradle project/android/settings.gradle.kts; do
+            if [ -f "$file" ]; then
+              echo "--- $file ---"
+              sed -n '1,240p' "$file"
+            fi
+          done
+
+          echo "========== ROOT BUILD GRADLE =========="
+          for file in project/android/build.gradle project/android/build.gradle.kts; do
+            if [ -f "$file" ]; then
+              echo "--- $file ---"
+              sed -n '1,240p' "$file"
+            fi
+          done
+
+          echo "========== REPOSITORY DECLARATIONS =========="
+          grep -RInE 'repositoriesMode|PREFER_SETTINGS|FAIL_ON_PROJECT_REPOS|repositories[[:space:]]*\\{|maven[[:space:]]*\\{' \
+            project/android --include='*.gradle' --include='*.gradle.kts' \
+            --exclude-dir=.gradle 2>/dev/null | head -200 || true
+
+          echo "Pemeriksaan selesai. Tidak ada file Gradle project yang diubah oleh step ini."
+
+      - name: Verify Project
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f "project/pubspec.yaml" ]; then
+            echo "ERROR: pubspec.yaml tidak ditemukan."
+            find project -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          echo "Flutter project terdeteksi."
+          echo "Pubspec ditemukan."
+
+      - name: Flutter Doctor
+        working-directory: project
+        run: |
+          flutter doctor -v
+
+      - name: Flutter pub get
+        working-directory: project
+        run: |
+          flutter pub get
+
+      - name: Build APK
+        working-directory: project
+        shell: bash
+        run: |
+          set -o pipefail
+
+          for attempt in 1 2 3; do
+            echo "Build APK percobaan $attempt/3"
+
+            if flutter build apk --release 2>&1 | tee /tmp/build.log; then
+              exit 0
+            fi
+
+            # Retry hanya untuk error jaringan/unduhan, bukan error kode.
+            if grep -qE "Server returned HTTP response code|Connection reset|Read timed out|connect timed out|Could not (GET|HEAD|resolve)|Premature EOF" /tmp/build.log; then
+              echo "Error jaringan terdeteksi, mengulang dalam 20 detik..."
+              sleep 20
+            else
+              echo "Bukan error jaringan, build dihentikan."
+              exit 1
+            fi
+          done
+
+          echo "Build gagal setelah 3 percobaan."
+          exit 1
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -e
+
+          APK_DIR="project/build/app/outputs/flutter-apk"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "Folder APK tidak ditemukan."
+            exit 1
+          fi
+
+          find "$APK_DIR" -type f -name "*.apk"
+
+          if ! find "$APK_DIR" -type f -name "*.apk" | grep -q .; then
+            echo "APK tidak berhasil dibuat."
+            exit 1
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-\${{ inputs.jobId }}
+          path: project/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-result-\${{ inputs.jobId }}
+          path: |
+            project/build/app/outputs/flutter-apk/
+            project/android/.gradle/
+          if-no-files-found: ignore
+          retention-days: 1
