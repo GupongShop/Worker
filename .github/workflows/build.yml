@@ -1,19 +1,29 @@
-name: Build Flutter APK
+name: Build APK
 
 on:
+  # Aplikasi CodeGlass meng-commit build-config.json (+ uploaded-project.zip / icon.png),
+  # sehingga run normalnya dipicu oleh push ini.
+  # Tanpa filter branch: tetap terpicu walau default branch repo bukan main/master.
+  push:
+    paths:
+      - 'build-config.json'
+  # Fallback: aplikasi memanggil dispatch TANPA input, jadi semua input wajib dibuat opsional.
   workflow_dispatch:
     inputs:
       jobId:
-        description: 'Job ID from Bot'
-        required: true
+        description: 'Job ID from Bot (opsional)'
+        required: false
+        default: ''
         type: string
       userId:
-        description: 'User ID'
-        required: true
+        description: 'User ID (opsional)'
+        required: false
+        default: ''
         type: string
       payload:
-        description: 'Build Payload JSON'
-        required: true
+        description: 'Build Payload JSON (opsional)'
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -25,12 +35,34 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Free disk space
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
           sudo apt-get clean || true
           df -h /
+
+      - name: Detect build mode
+        shell: bash
+        env:
+          BUILD_PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -e
+
+          if [ -n "${BUILD_PAYLOAD//[[:space:]]/}" ]; then
+            TYPE="flutter_zip"
+          elif [ -f build-config.json ]; then
+            TYPE="$(python3 -c "import json; print(json.load(open('build-config.json')).get('sourceType') or 'flutter_zip')")"
+          else
+            echo "ERROR: tidak ada payload dan build-config.json tidak ditemukan."
+            exit 1
+          fi
+
+          echo "Mode build: $TYPE"
+          echo "SOURCE_TYPE=$TYPE" >> "$GITHUB_ENV"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -115,13 +147,17 @@ jobs:
           ls -la "$ANDROID_HOME/build-tools" || true
 
       - name: Setup Flutter
+        if: env.SOURCE_TYPE != 'native_zip'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.5'
           channel: stable
           cache: true
 
-      - name: Extract project
+      # Mode Flutter ZIP: dari payload workflow_dispatch (zipBase64 / url)
+      # atau dari uploaded-project.zip yang di-commit aplikasi.
+      - name: Extract project (Flutter ZIP)
+        if: env.SOURCE_TYPE == 'flutter_zip'
         shell: bash
         env:
           BUILD_PAYLOAD: ${{ inputs.payload }}
@@ -129,63 +165,302 @@ jobs:
         run: |
           set -e
 
-          mkdir -p project
-
           python3 - <<'PY'
           import os
+          import io
           import json
           import base64
+          import shutil
           import zipfile
-          import io
           import urllib.request
+          from pathlib import Path
 
-          data = json.loads(os.environ["BUILD_PAYLOAD"])
+          payload = os.environ.get("BUILD_PAYLOAD", "").strip()
+          raw = None
 
-          encoded = (
-              data.get("zipBase64")
-              or data.get("zip")
-              or data.get("file")
-          )
+          if payload:
+              data = json.loads(payload)
 
-          if encoded:
-              if isinstance(encoded, str) and encoded.startswith("data:"):
-                  encoded = encoded.split(",", 1)[1]
-
-              raw = base64.b64decode(encoded)
-
-          else:
-              url = data.get("url")
-
-              if not url:
-                  raise SystemExit(
-                      "Payload tidak memiliki zipBase64 atau URL asset."
-                  )
-
-              request = urllib.request.Request(
-                  url,
-                  headers={
-                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                      "Accept": "application/octet-stream",
-                      "User-Agent": "LZ-Builder"
-                  }
+              encoded = (
+                  data.get("zipBase64")
+                  or data.get("zip")
+                  or data.get("file")
               )
 
-              with urllib.request.urlopen(request, timeout=180) as response:
-                  raw = response.read()
+              if encoded:
+                  if isinstance(encoded, str) and encoded.startswith("data:"):
+                      encoded = encoded.split(",", 1)[1]
+
+                  raw = base64.b64decode(encoded)
+
+              else:
+                  url = data.get("url")
+
+                  if not url:
+                      raise SystemExit(
+                          "Payload tidak memiliki zipBase64 atau URL asset."
+                      )
+
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                          "Accept": "application/octet-stream",
+                          "User-Agent": "LZ-Builder"
+                      }
+                  )
+
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      raw = response.read()
+          else:
+              zip_file = Path("uploaded-project.zip")
+
+              if not zip_file.exists():
+                  raise SystemExit("uploaded-project.zip tidak ditemukan.")
+
+              raw = zip_file.read_bytes()
 
           if not raw:
               raise SystemExit("File ZIP kosong.")
 
-          with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-              archive.extractall("project")
+          tmp = Path("/tmp/extracted")
+          shutil.rmtree(tmp, ignore_errors=True)
+          tmp.mkdir(parents=True)
 
-          print("Project berhasil diekstrak.")
+          with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+              archive.extractall(tmp)
+
+          root = tmp
+
+          if not (root / "pubspec.yaml").exists():
+              found = [
+                  f for f in tmp.rglob("pubspec.yaml")
+                  if len(f.relative_to(tmp).parts) <= 5
+              ]
+              found.sort(key=lambda f: len(f.parts))
+
+              if not found:
+                  raise SystemExit(
+                      "ZIP tidak berisi proyek Flutter (pubspec.yaml tidak ditemukan)."
+                  )
+
+              root = found[0].parent
+
+          shutil.rmtree("project", ignore_errors=True)
+          shutil.copytree(root, "project")
+
+          print("Project berhasil diekstrak dari:", root)
           PY
 
           echo "Isi direktori project:"
           ls -la project
 
+      # Mode Website to App: membuat wrapper WebView dari build-config.json.
+      - name: Create website wrapper
+        if: env.SOURCE_TYPE == 'website'
+        shell: bash
+        run: |
+          set -e
+
+          rm -rf project
+          flutter create --platforms=android --org com.codeglass --project-name codeglass_web_app project
+
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          cfg = json.loads(Path("build-config.json").read_text())
+
+          url = (cfg.get("url") or "").strip()
+          name = (cfg.get("name") or "Website App").strip() or "Website App"
+          package = (cfg.get("package") or "com.codeglass.website").strip()
+
+          if not url.startswith(("https://", "http://")):
+              raise SystemExit("URL website tidak valid")
+
+          project = Path("project")
+
+          (project / "pubspec.yaml").write_text("""name: codeglass_web_app
+          description: Website wrapped by CodeGlass
+          publish_to: none
+          version: 1.0.0+1
+
+          environment:
+            sdk: ">=3.4.0 <4.0.0"
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            webview_flutter: ^4.10.0
+
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+
+          flutter:
+            uses-material-design: true
+          """)
+
+          safe_url = (
+              url.replace("\\", "\\\\")
+                 .replace("'", "\\'")
+                 .replace("$", "\\$")
+          )
+          safe_name = (
+              name.replace("\\", "\\\\")
+                  .replace("'", "\\'")
+                  .replace("$", "\\$")
+          )
+
+          dart = """import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() => runApp(const WebsiteApp());
+
+          class WebsiteApp extends StatefulWidget {
+            const WebsiteApp({super.key});
+
+            @override
+            State<WebsiteApp> createState() => _WebsiteAppState();
+          }
+
+          class _WebsiteAppState extends State<WebsiteApp> {
+            late final WebViewController controller = WebViewController()
+              ..setJavaScriptMode(JavaScriptMode.unrestricted)
+              ..setBackgroundColor(const Color(0xFF111318))
+              ..loadRequest(Uri.parse('URL_PLACEHOLDER'));
+
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+                  debugShowCheckedModeBanner: false,
+                  title: 'NAME_PLACEHOLDER',
+                  theme: ThemeData.dark(),
+                  home: Scaffold(
+                    body: SafeArea(child: WebViewWidget(controller: controller)),
+                  ),
+                );
+          }
+          """
+
+          dart = dart.replace("URL_PLACEHOLDER", safe_url).replace("NAME_PLACEHOLDER", safe_name)
+
+          (project / "lib").mkdir(exist_ok=True)
+          (project / "lib" / "main.dart").write_text(dart)
+
+          for file in [
+              project / "android" / "app" / "build.gradle",
+              project / "android" / "app" / "build.gradle.kts",
+          ]:
+              if not file.exists():
+                  continue
+
+              text = file.read_text()
+
+              if file.name.endswith(".kts"):
+                  text = re.sub(
+                      r'applicationId\s*=\s*"[^"]+"',
+                      lambda m: 'applicationId = "' + package + '"',
+                      text
+                  )
+              else:
+                  text = re.sub(
+                      r"""applicationId\s+["'][^"']+["']""",
+                      lambda m: 'applicationId "' + package + '"',
+                      text
+                  )
+
+              file.write_text(text)
+
+          manifest = project / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+
+          if manifest.exists():
+              text = manifest.read_text()
+              permission = '<uses-permission android:name="android.permission.INTERNET" />'
+
+              if permission not in text:
+                  text = re.sub(
+                      r"(<manifest[^>]*>)",
+                      lambda m: m.group(1) + "\n    " + permission,
+                      text,
+                      count=1
+                  )
+
+              xml_name = name.replace("&", "&amp;").replace('"', "&quot;")
+
+              if re.search(r"<application[^>]*android:label=", text):
+                  text = re.sub(
+                      r"""(<application[^>]*android:label=)["'][^"']*["']""",
+                      lambda m: m.group(1) + '"' + xml_name + '"',
+                      text,
+                      count=1
+                  )
+              else:
+                  text = re.sub(
+                      r"<application\b",
+                      lambda m: '<application android:label="' + xml_name + '"',
+                      text,
+                      count=1
+                  )
+
+              manifest.write_text(text)
+
+          print("Website wrapper disiapkan:", url, "| nama aplikasi:", name)
+          PY
+
+      # Pastikan folder android/ lengkap untuk proyek Flutter dari ZIP.
+      - name: Ensure Android scaffold
+        if: env.SOURCE_TYPE == 'flutter_zip'
+        working-directory: project
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f android/settings.gradle ] && [ ! -f android/settings.gradle.kts ]; then
+            echo "Folder android/ tidak lengkap, membuat scaffold..."
+
+            NAME="$(grep -m1 '^name:' pubspec.yaml | sed 's/name:[[:space:]]*//' | tr -d '\r"')"
+            if [ -z "$NAME" ]; then NAME=app; fi
+
+            rm -rf /tmp/keep
+            mkdir -p /tmp/keep
+            cp pubspec.yaml /tmp/keep/pubspec.yaml
+            if [ -d lib ]; then cp -r lib /tmp/keep/lib; fi
+            if [ -d android/app/src ]; then cp -r android/app/src /tmp/keep/src; fi
+
+            flutter create --platforms=android --org com.codeglass --project-name "$NAME" .
+
+            cp /tmp/keep/pubspec.yaml pubspec.yaml
+            if [ -d /tmp/keep/lib ]; then rm -rf lib && cp -r /tmp/keep/lib lib; fi
+            if [ -d /tmp/keep/src ]; then cp -a /tmp/keep/src/. android/app/src/; fi
+            rm -rf test
+          else
+            echo "Folder android/ sudah lengkap."
+          fi
+
+      - name: Apply app icon
+        if: env.SOURCE_TYPE != 'native_zip'
+        shell: bash
+        run: |
+          set -e
+
+          if [ -f icon.png ] && [ -d project/android/app/src/main ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y imagemagick > /dev/null
+
+            for spec in "mipmap-mdpi 48" "mipmap-hdpi 72" "mipmap-xhdpi 96" "mipmap-xxhdpi 144" "mipmap-xxxhdpi 192"; do
+              set -- $spec
+              mkdir -p "project/android/app/src/main/res/$1"
+              convert icon.png -resize "$2x$2" "project/android/app/src/main/res/$1/ic_launcher.png"
+            done
+
+            echo "Icon aplikasi diterapkan."
+          else
+            echo "Tidak ada icon.png, lewati."
+          fi
+
       - name: Fix Gradle & SDK Compatibility
+        if: env.SOURCE_TYPE != 'native_zip'
         shell: bash
         run: |
           set -e
@@ -326,12 +601,14 @@ jobs:
           PY
 
       - name: Cache Gradle distribution
+        if: env.SOURCE_TYPE != 'native_zip'
         uses: actions/cache@v4
         with:
           path: /tmp/gradle-8.14.3-bin.zip
           key: gradle-dist-8.14.3
 
       - name: Prefetch Gradle distribution
+        if: env.SOURCE_TYPE != 'native_zip'
         shell: bash
         run: |
           WRAPPER="project/android/gradle/wrapper/gradle-wrapper.properties"
@@ -373,6 +650,7 @@ jobs:
       # injeksi melalui allprojects/init.d bisa memicu konflik repository.
       # Tampilkan konfigurasi Gradle project untuk diagnosis tanpa mengubahnya.
       - name: Inspect Gradle repository configuration
+        if: env.SOURCE_TYPE != 'native_zip'
         shell: bash
         run: |
           set +e
@@ -401,6 +679,7 @@ jobs:
           echo "Pemeriksaan selesai. Tidak ada file Gradle project yang diubah oleh step ini."
 
       - name: Verify Project
+        if: env.SOURCE_TYPE != 'native_zip'
         shell: bash
         run: |
           set -e
@@ -415,16 +694,19 @@ jobs:
           echo "Pubspec ditemukan."
 
       - name: Flutter Doctor
+        if: env.SOURCE_TYPE != 'native_zip'
         working-directory: project
         run: |
           flutter doctor -v
 
       - name: Flutter pub get
+        if: env.SOURCE_TYPE != 'native_zip'
         working-directory: project
         run: |
           flutter pub get
 
       - name: Build APK
+        if: env.SOURCE_TYPE != 'native_zip'
         working-directory: project
         shell: bash
         run: |
@@ -450,6 +732,48 @@ jobs:
           echo "Build gagal setelah 3 percobaan."
           exit 1
 
+      # Mode Native Android ZIP: build dengan gradlew milik proyek,
+      # lalu APK disalin ke folder output yang sama dengan Flutter.
+      - name: Build Native Android (ZIP)
+        if: env.SOURCE_TYPE == 'native_zip'
+        shell: bash
+        run: |
+          set -e
+
+          test -f uploaded-project.zip || { echo "ZIP native tidak ditemukan."; exit 1; }
+
+          rm -rf /tmp/native
+          mkdir -p /tmp/native
+          unzip -q uploaded-project.zip -d /tmp/native
+
+          ROOT=/tmp/native
+
+          if [ ! -f "$ROOT/settings.gradle" ] && [ ! -f "$ROOT/settings.gradle.kts" ]; then
+            FOUND="$(find "$ROOT" -mindepth 2 -maxdepth 5 \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+            if [ -n "$FOUND" ]; then
+              ROOT="$(dirname "$FOUND")"
+            fi
+          fi
+
+          if [ ! -f "$ROOT/gradlew" ]; then
+            echo "Project Native harus menyertakan gradlew di root project."
+            find "$ROOT" -maxdepth 3 -type f | head -80
+            exit 1
+          fi
+
+          chmod +x "$ROOT/gradlew"
+          cd "$ROOT"
+          ./gradlew --no-daemon assembleRelease
+
+          OUT="$GITHUB_WORKSPACE/project/build/app/outputs/flutter-apk"
+          mkdir -p "$OUT"
+          find . -type f -path '*/build/outputs/apk/*' -name '*.apk' -exec cp {} "$OUT/" \;
+
+          if ! find "$OUT" -name '*.apk' -type f | grep -q .; then
+            echo "Gradle selesai tetapi APK tidak ditemukan."
+            exit 1
+          fi
+
       - name: Verify APK
         shell: bash
         run: |
@@ -472,18 +796,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-release-${{ inputs.jobId }}
+          name: app-release-${{ inputs.jobId || github.run_id }}
           path: project/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload build result
-        if: always()
+      # Hanya saat gagal, dan tanpa APK: aplikasi mengekstrak semua .apk dari
+      # setiap artifact, jadi APK tidak boleh muncul dua kali.
+      - name: Upload build diagnostics
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-result-${{ inputs.jobId }}
-          path: |
-            project/build/app/outputs/flutter-apk/
-            project/android/.gradle/
+          name: build-result-${{ inputs.jobId || github.run_id }}
+          path: project/android/.gradle/
           if-no-files-found: ignore
           retention-days: 1
