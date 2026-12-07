@@ -46,7 +46,7 @@ jobs:
         run: |
           set -e
 
-          export ANDROID_HOME="\${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -124,8 +124,8 @@ jobs:
       - name: Extract project
         shell: bash
         env:
-          BUILD_PAYLOAD: \${{ inputs.payload }}
-          GH_TOKEN: \${{ github.token }}
+          BUILD_PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
 
@@ -212,42 +212,42 @@ jobs:
 
               # Kotlin DSL Android application.
               content = re.sub(
-                  r"""(id\\s*\\(\\s*["']com\\.android\\.application["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  r"""(id\s*\(\s*["']com\.android\.application["']\s*\)\s*version\s*)["'][^"']+["']""",
                   lambda m: m.group(1) + '"' + agp_version + '"',
                   content
               )
 
               # Kotlin DSL Android library.
               content = re.sub(
-                  r"""(id\\s*\\(\\s*["']com\\.android\\.library["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  r"""(id\s*\(\s*["']com\.android\.library["']\s*\)\s*version\s*)["'][^"']+["']""",
                   lambda m: m.group(1) + '"' + agp_version + '"',
                   content
               )
 
               # Kotlin DSL Kotlin Android.
               content = re.sub(
-                  r"""(id\\s*\\(\\s*["']org\\.jetbrains\\.kotlin\\.android["']\\s*\\)\\s*version\\s*)["'][^"']+["']""",
+                  r"""(id\s*\(\s*["']org\.jetbrains\.kotlin\.android["']\s*\)\s*version\s*)["'][^"']+["']""",
                   lambda m: m.group(1) + '"' + kotlin_version + '"',
                   content
               )
 
               # Groovy DSL Android application.
               content = re.sub(
-                  r"""(id\\s+['"]com\\.android\\.application['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  r"""(id\s+['"]com\.android\.application['"]\s+version\s+)['"][^'"]+['"]""",
                   lambda m: m.group(1) + "'" + agp_version + "'",
                   content
               )
 
               # Groovy DSL Android library.
               content = re.sub(
-                  r"""(id\\s+['"]com\\.android\\.library['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  r"""(id\s+['"]com\.android\.library['"]\s+version\s+)['"][^'"]+['"]""",
                   lambda m: m.group(1) + "'" + agp_version + "'",
                   content
               )
 
               # Groovy DSL Kotlin Android.
               content = re.sub(
-                  r"""(id\\s+['"]org\\.jetbrains\\.kotlin\\.android['"]\\s+version\\s+)['"][^'"]+['"]""",
+                  r"""(id\s+['"]org\.jetbrains\.kotlin\.android['"]\s+version\s+)['"][^'"]+['"]""",
                   lambda m: m.group(1) + "'" + kotlin_version + "'",
                   content
               )
@@ -264,19 +264,19 @@ jobs:
               content = file.read_text()
 
               content = re.sub(
-                  r"""(com\\.android\\.tools\\.build:gradle:)['"][^'"]+['"]""",
+                  r"""(com\.android\.tools\.build:gradle:)['"][^'"]+['"]""",
                   lambda m: m.group(1) + agp_version,
                   content
               )
 
               content = re.sub(
-                  r"""(org\\.jetbrains\\.kotlin:kotlin-gradle-plugin:)['"][^'"]+['"]""",
+                  r"""(org\.jetbrains\.kotlin:kotlin-gradle-plugin:)['"][^'"]+['"]""",
                   lambda m: m.group(1) + kotlin_version,
                   content
               )
 
               content = re.sub(
-                  r"""(kotlin_version\\s*=\\s*)['"][^'"]+['"]""",
+                  r"""(kotlin_version\s*=\s*)['"][^'"]+['"]""",
                   lambda m: m.group(1) + "'" + kotlin_version + "'",
                   content
               )
@@ -297,7 +297,7 @@ jobs:
 
               content = re.sub(
                   r"distributionUrl=.*",
-                  "distributionUrl=https\\\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip",
+                  lambda m: "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip",
                   content
               )
 
@@ -309,13 +309,13 @@ jobs:
               content = file.read_text()
 
               content = re.sub(
-                  r"(?m)^(\\s*compileSdk(?:Version)?\\s*(?:=\\s*)?)\\d+",
+                  r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)\d+",
                   lambda m: m.group(1) + "36",
                   content
               )
 
               content = re.sub(
-                  r"(?m)^(\\s*targetSdk(?:Version)?\\s*(?:=\\s*)?)\\d+",
+                  r"(?m)^(\s*targetSdk(?:Version)?\s*(?:=\s*)?)\d+",
                   lambda m: m.group(1) + "36",
                   content
               )
@@ -342,10 +342,10 @@ jobs:
           fi
 
           if [ ! -s /tmp/gradle-8.14.3-bin.zip ]; then
-            for url in \\
-              https://services.gradle.org/distributions/gradle-8.14.3-bin.zip \\
-              https://mirrors.cloud.tencent.com/gradle/gradle-8.14.3-bin.zip \\
-              https://repo.huaweicloud.com/gradle/gradle-8.14.3-bin.zip \\
+            for url in \
+              https://services.gradle.org/distributions/gradle-8.14.3-bin.zip \
+              https://mirrors.cloud.tencent.com/gradle/gradle-8.14.3-bin.zip \
+              https://repo.huaweicloud.com/gradle/gradle-8.14.3-bin.zip \
               https://mirrors.aliyun.com/gradle/gradle-8.14.3-bin.zip
             do
               echo "Mencoba: $url"
@@ -394,7 +394,7 @@ jobs:
           done
 
           echo "========== REPOSITORY DECLARATIONS =========="
-          grep -RInE 'repositoriesMode|PREFER_SETTINGS|FAIL_ON_PROJECT_REPOS|repositories[[:space:]]*\\{|maven[[:space:]]*\\{' \
+          grep -RInE 'repositoriesMode|PREFER_SETTINGS|FAIL_ON_PROJECT_REPOS|repositories[[:space:]]*\{|maven[[:space:]]*\{' \
             project/android --include='*.gradle' --include='*.gradle.kts' \
             --exclude-dir=.gradle 2>/dev/null | head -200 || true
 
@@ -472,7 +472,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-release-\${{ inputs.jobId }}
+          name: app-release-${{ inputs.jobId }}
           path: project/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 7
@@ -481,7 +481,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-result-\${{ inputs.jobId }}
+          name: build-result-${{ inputs.jobId }}
           path: |
             project/build/app/outputs/flutter-apk/
             project/android/.gradle/
