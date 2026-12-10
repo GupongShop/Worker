@@ -1,8 +1,9 @@
 {
-  "url": "https://5rt123abc.com",
-  "sourceType": "website",
-  "package": "com.codeglass.website",
-  "name": "rt",
-  "icon": "icon.png",
-  "builtAt": "2026-12-10T05:32:44.690163Z"
+  "url": "",
+  "sourceType": "flutter_zip",
+  "package": "",
+  "name": "Flutter ZIP",
+  "icon": null,
+  "zipChunks": 11,
+  "builtAt": "2026-12-10T06:20:21.796516Z"
 }
